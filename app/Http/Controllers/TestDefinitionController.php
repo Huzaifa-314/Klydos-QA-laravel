@@ -1,0 +1,517 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+use App\Models\Website;
+use App\Models\TestDefinition;
+use App\Models\TestDefinitionTemplate;
+
+
+class TestDefinitionController extends Controller
+{
+    /**
+     * Display a listing of the resource.
+     */
+    public function index(Request $request)
+    {
+        $query = TestDefinition::whereHas('website', function ($q) use ($request) {
+            $q->where('user_id', $request->user()->id);
+        })
+        ->with(['website', 'testCases.testRuns' => function ($query) {
+            $query->latest()->limit(1);
+        }]);
+
+        // Search functionality
+        if ($request->filled('search')) {
+            $search = $request->get('search');
+            $query->where(function ($q) use ($search) {
+                $q->where('description', 'like', "%{$search}%")
+                  ->orWhereHas('website', function ($websiteQuery) use ($search) {
+                      $websiteQuery->where('url', 'like', "%{$search}%");
+                  });
+            });
+        }
+
+        // Filter by website
+        if ($request->filled('website_id')) {
+            $query->where('website_id', $request->get('website_id'));
+        }
+
+        // Filter by date range
+        if ($request->filled('date_from')) {
+            $query->whereDate('created_at', '>=', $request->get('date_from'));
+        }
+        if ($request->filled('date_to')) {
+            $query->whereDate('created_at', '<=', $request->get('date_to'));
+        }
+
+        // Filter by last run result
+        if ($request->filled('last_result')) {
+            $result = $request->get('last_result');
+            $query->whereHas('testCases', function ($q) use ($result) {
+                $q->whereHas('testRuns', function ($runQuery) use ($result) {
+                    $runQuery->where('result', $result)
+                             ->whereRaw('id IN (SELECT MAX(id) FROM test_runs WHERE test_case_id = test_cases.id GROUP BY test_case_id)');
+                });
+            });
+        }
+
+        // Sorting
+        $sortBy = $request->get('sort_by', 'created_at');
+        $sortOrder = $request->get('sort_order', 'desc');
+        
+        // Validate sort_by to prevent SQL injection
+        $allowedSorts = ['created_at', 'updated_at', 'description'];
+        if (!in_array($sortBy, $allowedSorts)) {
+            $sortBy = 'created_at';
+        }
+        
+        // Validate sort_order
+        $sortOrder = strtolower($sortOrder) === 'asc' ? 'asc' : 'desc';
+
+        $query->orderBy($sortBy, $sortOrder);
+
+        $testDefinitions = $query->paginate(15)->withQueryString();
+
+        // Get websites for filter dropdown
+        $websites = $request->user()->websites()->orderBy('url')->get();
+
+        return view('test_definitions.index', compact('testDefinitions', 'websites'));
+    }
+
+    /**
+     * Show the form for creating a new resource.
+     */
+    public function create(Request $request)
+    {
+        $websiteId = $request->query('website_id');
+        $websites = $request->user()->websites()->get();
+        
+        if ($websiteId) {
+            $website = Website::findOrFail($websiteId);
+            if ($website->user_id !== $request->user()->id) {
+                abort(403);
+            }
+        } else {
+            $website = null;
+            if ($websites->isEmpty()) {
+                return redirect()->route('websites.index')->with('error', 'Please add a website first before creating a test definition.');
+            }
+        }
+
+        $templates = TestDefinitionTemplate::where(function($query) use ($request) {
+            $query->where('is_system', true)
+                  ->orWhere('user_id', $request->user()->id);
+        })->latest()->get();
+
+        return view('test_definitions.create', compact('website', 'websites', 'templates'));
+    }
+
+    /**
+     * Store a newly created resource in storage.
+     */
+    public function store(Request $request)
+    {
+        $validated = $request->validate([
+            'website_id' => 'required|exists:websites,id',
+            'description' => 'required|string',
+            'execute_immediately' => 'sometimes|boolean',
+        ]);
+
+        $website = Website::findOrFail($validated['website_id']);
+
+        if ($website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        $definition = $website->testDefinitions()->create([
+            'description' => $validated['description'],
+        ]);
+
+        $message = 'Test definition saved successfully. You can now run the test to execute it using AI-driven execution.';
+        
+        // Execute immediately if requested
+        if ($request->has('execute_immediately') && $request->boolean('execute_immediately')) {
+            $executor = app(\App\Services\TestExecutionService::class);
+            
+            // Use AI-driven execution since we don't have pre-generated steps
+            try {
+                $testRun = $executor->runAiDriven($definition);
+                
+                if ($testRun && $testRun->result === 'fail') {
+                    $hasFailure = true;
+                } else {
+                    $hasFailure = false;
+                }
+                
+                // Update website status based on test results
+                $website->updateStatusFromTestResult($hasFailure ? 'fail' : 'pass');
+                
+                $message .= ' Test executed successfully.';
+            } catch (\Exception $e) {
+                $message .= ' However, test execution failed: ' . $e->getMessage();
+            }
+        }
+
+        return redirect()->route('test-definitions.index')->with('success', $message);
+    }
+
+    /**
+     * Display the specified resource.
+     */
+    public function show(TestDefinition $testDefinition)
+    {
+        if ($testDefinition->website->user_id !== request()->user()->id) {
+            abort(403);
+        }
+
+        $testDefinition->load(['website', 'testCases.testRuns' => function ($query) {
+            $query->latest()->limit(10);
+        }]);
+
+        return view('test_definitions.show', compact('testDefinition'));
+    }
+
+    /**
+     * Show the form for editing the specified resource.
+     */
+    public function edit(TestDefinition $testDefinition)
+    {
+        if ($testDefinition->website->user_id !== request()->user()->id) {
+            abort(403);
+        }
+
+        $testDefinition->load('website');
+        $websites = request()->user()->websites()->get();
+
+        return view('test_definitions.edit', compact('testDefinition', 'websites'));
+    }
+
+    /**
+     * Update the specified resource in storage.
+     */
+    public function update(Request $request, TestDefinition $testDefinition)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        $validated = $request->validate([
+            'website_id' => 'required|exists:websites,id',
+            'description' => 'required|string',
+        ]);
+
+        $website = Website::findOrFail($validated['website_id']);
+
+        if ($website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        $testDefinition->update([
+            'website_id' => $validated['website_id'],
+            'description' => $validated['description'],
+        ]);
+
+        return redirect()->route('test-definitions.index')->with('success', 'Test definition updated successfully.');
+    }
+
+    /**
+     * Remove the specified resource from storage.
+     */
+    public function destroy(TestDefinition $testDefinition)
+    {
+        if ($testDefinition->website->user_id !== request()->user()->id) {
+            abort(403);
+        }
+
+        $testDefinition->delete();
+
+        return redirect()->route('test-definitions.index')->with('success', 'Test definition deleted successfully.');
+    }
+
+    /**
+     * Run the test execution.
+     */
+    public function run(Request $request, TestDefinition $testDefinition, \App\Services\TestExecutionService $executor)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        // Check if async execution is requested
+        if ($request->has('async') && $request->boolean('async')) {
+            return $this->runAsync($request, $testDefinition, $executor);
+        }
+
+        $website = $testDefinition->website;
+        $hasFailure = false;
+
+        // Check if test definition has pre-generated steps (legacy) or should use AI-driven execution
+        $testCases = $testDefinition->testCases;
+        
+        if ($testCases->isEmpty() || empty($testCases->first()->steps)) {
+            // Use AI-driven execution
+            try {
+                $testRun = $executor->runAiDriven($testDefinition);
+                
+                if ($testRun && $testRun->result === 'fail') {
+                    $hasFailure = true;
+                }
+            } catch (\Exception $e) {
+                return redirect()->back()->with('error', 'Test execution failed: ' . $e->getMessage());
+            }
+        } else {
+            // Use pre-generated steps (legacy support)
+            foreach ($testCases as $testCase) {
+                $testRun = $executor->run($testCase);
+                $testCase->update(['status' => 'completed']);
+                
+                // Track if any test failed
+                if ($testRun->result === 'fail') {
+                    $hasFailure = true;
+                }
+            }
+        }
+
+        // Update website status based on test results
+        // If any test failed, mark as error; otherwise mark as pass
+        $website->updateStatusFromTestResult($hasFailure ? 'fail' : 'pass');
+
+        return redirect()->back()->with('success', 'Test execution completed.');
+    }
+
+    /**
+     * Start async test execution and redirect to execution page
+     */
+    public function runAsync(Request $request, TestDefinition $testDefinition, \App\Services\TestExecutionService $executor)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        $testCases = $testDefinition->testCases;
+        
+        // Check if we should use AI-driven execution or pre-generated steps
+        if ($testCases->isEmpty() || empty($testCases->first()->steps)) {
+            // AI-driven execution - create test run and start execution
+            try {
+                $testRun = $executor->runAiDrivenAsync($testDefinition);
+                
+                if (!$testRun) {
+                    return redirect()->back()->with('error', 'Failed to start AI-driven test execution.');
+                }
+                
+                return redirect()->route('test-definitions.execute', [
+                    'testDefinition' => $testDefinition,
+                    'testRun' => $testRun
+                ]);
+            } catch (\Exception $e) {
+                return redirect()->back()->with('error', 'Failed to start test execution: ' . $e->getMessage());
+            }
+        }
+
+        // Pre-generated steps (legacy support)
+        // Create test runs for all test cases
+        $testRuns = [];
+        foreach ($testCases as $testCase) {
+            $testRun = $testCase->testRuns()->create([
+                'status' => 'running',
+                'current_step' => 0,
+                'total_steps' => count($testCase->steps ?? []),
+                'result' => null,
+                'logs' => [],
+                'executed_at' => now(),
+            ]);
+            
+            $testCase->update(['status' => 'running']);
+            
+            // Execute first step immediately for each test case
+            $executor->executeStep($testRun);
+            
+            $testRuns[] = $testRun;
+        }
+
+        // Use the first test run for the route (for backward compatibility)
+        // But the view will show all test cases
+        return redirect()->route('test-definitions.execute', [
+            'testDefinition' => $testDefinition,
+            'testRun' => $testRuns[0]
+        ]);
+    }
+
+    /**
+     * Show test execution interface
+     */
+    public function execute(Request $request, TestDefinition $testDefinition, \App\Models\TestRun $testRun)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            abort(403);
+        }
+
+        // Verify test run belongs to test definition
+        if ($testRun->testCase->test_definition_id !== $testDefinition->id) {
+            abort(404);
+        }
+
+        // Load all test cases with their latest test runs
+        $testDefinition->load(['website', 'testCases' => function ($query) {
+            $query->with(['testRuns' => function ($q) {
+                $q->latest()->limit(1);
+            }]);
+        }]);
+
+        return view('test_definitions.execute', compact('testDefinition', 'testRun'));
+    }
+
+    /**
+     * Get test execution progress (API endpoint for polling)
+     */
+    public function progress(Request $request, TestDefinition $testDefinition, \App\Models\TestRun $testRun)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            return response()->json(['error' => 'Unauthorized'], 403);
+        }
+
+        // Verify test run belongs to test definition
+        if ($testRun->testCase->test_definition_id !== $testDefinition->id) {
+            return response()->json(['error' => 'Not found'], 404);
+        }
+
+        $executor = app(\App\Services\TestExecutionService::class);
+        
+        // Get all test cases for this definition
+        $testCases = $testDefinition->testCases()->with(['testRuns' => function ($query) {
+            $query->latest()->limit(1);
+        }])->get();
+        
+        $allTestRuns = [];
+        $allCompleted = true;
+        $hasFailure = false;
+        
+        // Process all test cases
+        foreach ($testCases as $testCase) {
+            $latestTestRun = $testCase->testRuns->first();
+            
+            if (!$latestTestRun) {
+                // Check if this is AI-driven execution (empty steps) or pre-generated
+                $isAiDriven = empty($testCase->steps);
+                
+                // Create test run if it doesn't exist
+                $latestTestRun = $testCase->testRuns()->create([
+                    'status' => 'running',
+                    'current_step' => 0,
+                    'total_steps' => $isAiDriven ? 0 : count($testCase->steps ?? []),
+                    'result' => null,
+                    'logs' => [],
+                    'executed_at' => now(),
+                ]);
+                $testCase->update(['status' => 'running']);
+            }
+            
+            // Continue execution if still running
+            if ($latestTestRun->status === 'running' || $latestTestRun->status === 'pending') {
+                // Check if AI-driven execution
+                $isAiDriven = empty($testCase->steps);
+                
+                if ($isAiDriven) {
+                    $latestTestRun = $executor->executeAiDrivenStep($latestTestRun->fresh());
+                } else {
+                    $latestTestRun = $executor->executeStep($latestTestRun->fresh());
+                }
+                $allCompleted = false;
+            }
+            
+            // Track failures
+            if ($latestTestRun->result === 'fail') {
+                $hasFailure = true;
+            }
+            
+            $allTestRuns[] = [
+                'test_case_id' => $testCase->id,
+                'test_run_id' => $latestTestRun->id,
+                'status' => $latestTestRun->status,
+                'current_step' => $latestTestRun->current_step ?? 0,
+                'total_steps' => $latestTestRun->total_steps ?? 0,
+                'result' => $latestTestRun->result,
+                'logs' => $latestTestRun->logs ?? [],
+                'screenshot' => $latestTestRun->screenshot ?? null,
+                'executed_actions' => $latestTestRun->executed_actions ?? null,
+                'progress_percent' => $latestTestRun->total_steps > 0 
+                    ? round((($latestTestRun->current_step ?? 0) / $latestTestRun->total_steps) * 100) 
+                    : ($latestTestRun->current_step ?? 0) * 10, // Estimate for AI-driven
+            ];
+        }
+        
+        // Update website status if all completed
+        if ($allCompleted) {
+            foreach ($testCases as $testCase) {
+                $testCase->update(['status' => 'completed']);
+            }
+            $website = $testDefinition->website;
+            $website->updateStatusFromTestResult($hasFailure ? 'fail' : 'pass');
+        }
+        
+        // Calculate overall progress
+        $totalSteps = array_sum(array_column($allTestRuns, 'total_steps'));
+        $completedSteps = array_sum(array_column($allTestRuns, 'current_step'));
+        $overallProgress = $totalSteps > 0 ? round(($completedSteps / $totalSteps) * 100) : 0;
+        
+        // Determine overall status
+        $overallStatus = $allCompleted ? 'completed' : 'running';
+        // Check if any test was stopped
+        $anyStopped = false;
+        foreach ($allTestRuns as $testRunData) {
+            if ($testRunData['result'] === 'stopped') {
+                $anyStopped = true;
+                break;
+            }
+        }
+        $overallResult = $allCompleted ? ($anyStopped ? 'stopped' : ($hasFailure ? 'fail' : 'pass')) : null;
+        
+        return response()->json([
+            'overall_status' => $overallStatus,
+            'overall_result' => $overallResult,
+            'overall_progress' => $overallProgress,
+            'test_runs' => $allTestRuns,
+            'total_test_cases' => count($testCases),
+            'completed_test_cases' => count(array_filter($allTestRuns, fn($tr) => $tr['status'] === 'completed')),
+        ]);
+    }
+
+    /**
+     * Stop test execution
+     */
+    public function stop(Request $request, TestDefinition $testDefinition, \App\Models\TestRun $testRun)
+    {
+        if ($testDefinition->website->user_id !== $request->user()->id) {
+            return response()->json(['error' => 'Unauthorized'], 403);
+        }
+
+        // Verify test run belongs to test definition
+        if ($testRun->testCase->test_definition_id !== $testDefinition->id) {
+            return response()->json(['error' => 'Not found'], 404);
+        }
+
+        $executor = app(\App\Services\TestExecutionService::class);
+        $result = $executor->stopTestExecution($testDefinition);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Test execution stopped successfully',
+            'stopped_test_runs' => $result['stopped_count'],
+        ]);
+    }
+
+    /**
+     * Preview endpoint deprecated - AI-driven execution no longer requires pre-generated steps
+     */
+    public function preview(Request $request)
+    {
+        return response()->json([
+            'success' => false,
+            'error' => 'Preview endpoint is deprecated. Test execution now uses AI-driven execution that analyzes the website dynamically.',
+        ], 410);
+    }
+}
